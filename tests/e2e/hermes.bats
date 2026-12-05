@@ -16,11 +16,12 @@ setup() {
     SERVER_PID=$!
 
     for ((attempt = 0; attempt < 100; attempt++)); do
-        if curl --silent --fail --max-time 1 "$BASE_URL/health" >/dev/null; then
-            return
-        fi
         if ! kill -0 "$SERVER_PID" 2>/dev/null; then
             break
+        fi
+        if grep -q "Uvicorn running on" "$TEST_DIR/server.log" &&
+            curl --silent --fail --max-time 1 "$BASE_URL/health" >/dev/null; then
+            return
         fi
         sleep 0.1
     done
