@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Poetry
-RUN pip install poetry
+RUN pip install poetry==2.3.3
 
 # Configure Poetry
 ENV POETRY_NO_INTERACTION=1 \
@@ -24,7 +24,7 @@ ENV POETRY_NO_INTERACTION=1 \
 WORKDIR /app
 
 # Copy poetry files
-COPY pyproject.toml poetry.toml README.md ./
+COPY pyproject.toml poetry.lock poetry.toml README.md ./
 
 # Install dependencies without installing the current project
 RUN poetry install --only=main --no-root && rm -rf $POETRY_CACHE_DIR
@@ -46,7 +46,7 @@ EXPOSE 8000
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=30s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:8000/health || exit 1
+    CMD curl -f http://localhost:8000/ready || exit 1
 
 # Run the application
 CMD ["poetry", "run", "uvicorn", "hermesbaby.hermes.main:app", "--host", "0.0.0.0", "--port", "8000"]

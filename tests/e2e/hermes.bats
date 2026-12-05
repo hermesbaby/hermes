@@ -11,6 +11,9 @@ setup() {
         HERMES_BASE_DIRECTORY="$TEST_DIR/data" \
         HERMES_API_TOKEN="$TOKEN" \
         HERMES_URL_REGEX='^/deployments/' \
+        HERMES_MAX_UPLOAD_BYTES=4096 \
+        HERMES_MAX_EXPANDED_BYTES=4096 \
+        HERMES_MAX_ARCHIVE_ENTRIES=10 \
         python -m uvicorn hermesbaby.hermes.main:app --host 127.0.0.1 --port "$PORT" \
         >"$TEST_DIR/server.log" 2>&1 &
     SERVER_PID=$!
@@ -30,6 +33,10 @@ setup() {
 }
 
 teardown() {
+    if [ -n "${STATIC_PID:-}" ]; then
+        kill "$STATIC_PID" 2>/dev/null || true
+        wait "$STATIC_PID" 2>/dev/null || true
+    fi
     if [ -n "${SERVER_PID:-}" ]; then
         kill "$SERVER_PID" 2>/dev/null || true
         wait "$SERVER_PID" 2>/dev/null || true
@@ -116,4 +123,44 @@ request() {
     [ "$status" -eq 0 ]
     [ "$output" = "400" ]
     [ ! -e "$TEST_DIR/data/deployments/escaped.txt" ]
+}
+
+@test "readiness detects missing storage while liveness remains available" {
+    run request "$BASE_URL/ready"
+    [ "$output" = "200" ]
+    rmdir "$TEST_DIR/data"
+    run request "$BASE_URL/ready"
+    [ "$output" = "503" ]
+    run request "$BASE_URL/health"
+    [ "$output" = "200" ]
+}
+
+@test "failed replacement preserves served content and cleans private artifacts" {
+    mkdir -p "$TEST_DIR/data/deployments/site"
+    echo "previous" >"$TEST_DIR/data/deployments/site/index.html"
+    echo "invalid" >"$TEST_DIR/invalid.zip"
+    run request -X PUT -H "X-API-Token: $TOKEN" \
+        -F "file=@$TEST_DIR/invalid.zip" "$BASE_URL/deployments/site"
+    [ "$output" = "400" ]
+
+    python -c 'import sys, zipfile; z = zipfile.ZipFile(sys.argv[1], "w", compression=zipfile.ZIP_DEFLATED); z.writestr("index.html", "x" * 8192); z.close()' "$TEST_DIR/large.zip"
+    run request -X PUT -H "X-API-Token: $TOKEN" \
+        -F "file=@$TEST_DIR/large.zip" "$BASE_URL/deployments/site"
+    [ "$output" = "413" ]
+
+    STATIC_PORT="$(python -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+    python -m http.server "$STATIC_PORT" --bind 127.0.0.1 --directory "$TEST_DIR/data" >"$TEST_DIR/static.log" 2>&1 &
+    STATIC_PID=$!
+    for ((attempt = 0; attempt < 50; attempt++)); do
+        if curl --silent --fail "http://127.0.0.1:$STATIC_PORT/deployments/site/index.html" >/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    run request "http://127.0.0.1:$STATIC_PORT/deployments/site/index.html"
+    [ "$status" -eq 0 ]
+    [ "$output" = "200" ]
+    [ "$(cat "$TEST_DIR/response.json")" = "previous" ]
+    [ "$(find "$TEST_DIR/.data.hermes-state" -mindepth 1 -maxdepth 1 ! -name lock | wc -l)" -eq 0 ]
+    [ "$(find "$TEST_DIR/data" -name '*staging*' -o -name '*backup*' -o -name 'upload-*' | wc -l)" -eq 0 ]
 }
