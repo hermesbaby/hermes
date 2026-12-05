@@ -494,7 +494,13 @@ poetry run pytest
 
 # Run with coverage
 poetry run pytest --cov=hermesbaby
+
+# Run end-to-end tests (requires bats, curl, and tar)
+poetry run bats tests/e2e
 ```
+
+The end-to-end tests start a local server and use temporary directories, which
+are removed after each test.
 
 ### Testing the Docker Image
 
