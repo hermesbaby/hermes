@@ -237,8 +237,28 @@ async def extract_archive(
     _: None = Depends(verify_api_token)
 ):
     """Accept PUT requests with archive files (tar.gz, .tgz, .zip, .7z) and extract them to the specified path"""
+    temp_file_path = None
+    staging_path = None
+    backup_path = None
+    backup_holder = None
+    backup_moved = False
+
     try:
         ensure_path_allowed(path)
+        # Resolve the target and ensure it remains under the configured base directory.
+        base_path = pathlib.Path(settings.base_directory).resolve()
+        full_path = (base_path / path.lstrip('/')).resolve()
+        if full_path != base_path and base_path not in full_path.parents:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid path: must reside within the configured base directory"
+            )
+        if full_path == pathlib.Path(full_path.anchor):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot replace the filesystem root"
+            )
+
         # Determine archive type and validate
         archive_type = get_archive_type(file.filename)
         if archive_type == "unknown":
@@ -247,11 +267,7 @@ async def extract_archive(
                 detail="File must be a supported archive format: .tar.gz, .tgz, .zip, or .7z"
             )
 
-        # Construct the full path by joining base directory with the requested path
-        full_path = pathlib.Path(settings.base_directory) / path.lstrip('/')
-
         # Validate that the base directory exists and is writable
-        base_path = pathlib.Path(settings.base_directory)
         if not base_path.exists():
             raise HTTPException(
                 status_code=500,
@@ -279,20 +295,13 @@ async def extract_archive(
                 detail=f"Temporary directory is not writable: {temp_dir}. Please check directory permissions."
             )
 
-        # Remove existing content if the path exists
-        if full_path.exists():
-            if full_path.is_file():
-                full_path.unlink()
-            elif full_path.is_dir():
-                shutil.rmtree(full_path)
-
-        # Create the directory structure (including intermediate directories)
+        # Create the parent directory so the staging directory is on the same filesystem.
         try:
-            full_path.mkdir(parents=True, exist_ok=True)
+            full_path.parent.mkdir(parents=True, exist_ok=True)
         except PermissionError as e:
             raise HTTPException(
                 status_code=500,
-                detail=f"Permission denied creating directory: {full_path}. Error: {str(e)}. Please check directory permissions and ensure the container has write access."
+                detail=f"Permission denied creating directory: {full_path.parent}. Error: {str(e)}. Please check directory permissions and ensure the container has write access."
             )
 
         # Determine appropriate file suffix for temporary file
@@ -312,39 +321,67 @@ async def extract_archive(
             temp_file.write(content)
             temp_file_path = temp_file.name
 
+        staging_parent = full_path.parent if full_path != base_path else base_path.parent
+        staging_path = pathlib.Path(tempfile.mkdtemp(
+            prefix=f".{full_path.name}.staging-", dir=staging_parent))
+        staging_path.chmod(0o755)
+
+        # Extract and validate the complete archive before changing the destination.
+        if archive_type == "tar.gz":
+            extracted_paths = extract_tar_gz(temp_file_path, staging_path)
+        elif archive_type == "zip":
+            extracted_paths = extract_zip(temp_file_path, staging_path)
+        elif archive_type == "7z":
+            extracted_paths = extract_7z(temp_file_path, staging_path)
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported archive format: {archive_type}"
+            )
+
+        extracted_items = list(staging_path.iterdir())
+        extracted_names = [item.name for item in extracted_items]
+
+        # Keep the previous deployment available for rollback if promotion fails.
+        if full_path.exists() or full_path.is_symlink():
+            backup_holder = pathlib.Path(tempfile.mkdtemp(
+                prefix=f".{full_path.name}.backup-", dir=staging_parent))
+            backup_path = backup_holder / "previous"
+            if full_path == base_path and temp_file_path:
+                os.unlink(temp_file_path)
+                temp_file_path = None
+            os.replace(full_path, backup_path)
+            backup_moved = True
+
         try:
-            # Extract the archive based on its type
-            if archive_type == "tar.gz":
-                extracted_paths = extract_tar_gz(temp_file_path, full_path)
-            elif archive_type == "zip":
-                extracted_paths = extract_zip(temp_file_path, full_path)
-            elif archive_type == "7z":
-                extracted_paths = extract_7z(temp_file_path, full_path)
+            os.replace(staging_path, full_path)
+            staging_path = None
+        except Exception:
+            if backup_moved:
+                os.replace(backup_path, full_path)
+                backup_moved = False
+            raise
+
+        if backup_moved:
+            if backup_path.is_dir() and not backup_path.is_symlink():
+                shutil.rmtree(backup_path, ignore_errors=True)
             else:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Unsupported archive format: {archive_type}"
-                )
+                backup_path.unlink(missing_ok=True)
+            backup_moved = False
+            backup_holder.rmdir()
+            backup_holder = None
 
-            # Get list of extracted files/directories at the root level for response
-            extracted_items = list(full_path.iterdir())
-            extracted_names = [item.name for item in extracted_items]
-
-            return {
-                "endpoint": f"/{path}",
-                "method": "PUT",
-                "created_path": str(full_path),
-                "status": "extracted",
-                "archive_type": archive_type,
-                "filename": file.filename,
-                "file_size": len(content),
-                "extracted_items": extracted_names,
-                "total_extracted_paths": len(extracted_paths)
-            }
-
-        finally:
-            # Clean up the temporary file
-            os.unlink(temp_file_path)
+        return {
+            "endpoint": f"/{path}",
+            "method": "PUT",
+            "created_path": str(full_path),
+            "status": "extracted",
+            "archive_type": archive_type,
+            "filename": file.filename,
+            "file_size": len(content),
+            "extracted_items": extracted_names,
+            "total_extracted_paths": len(extracted_paths)
+        }
 
     except HTTPException:
         # Re-raise HTTP exceptions as-is
@@ -354,6 +391,13 @@ async def extract_archive(
             status_code=500,
             detail=f"Failed to extract archive: {str(e)}"
         )
+    finally:
+        if temp_file_path and os.path.exists(temp_file_path):
+            os.unlink(temp_file_path)
+        if staging_path and staging_path.exists():
+            shutil.rmtree(staging_path, ignore_errors=True)
+        if backup_holder and backup_holder.exists() and not backup_moved:
+            shutil.rmtree(backup_holder, ignore_errors=True)
 
 
 @app.delete("/{path:path}")
