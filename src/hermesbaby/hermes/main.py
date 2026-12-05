@@ -245,19 +245,18 @@ async def extract_archive(
 
     try:
         ensure_path_allowed(path)
-        if not path.strip("/"):
-            raise HTTPException(
-                status_code=400,
-                detail="Path is required for PUT and cannot be the base directory"
-            )
-
         # Resolve the target and ensure it remains under the configured base directory.
         base_path = pathlib.Path(settings.base_directory).resolve()
         full_path = (base_path / path.lstrip('/')).resolve()
-        if base_path not in full_path.parents:
+        if full_path != base_path and base_path not in full_path.parents:
             raise HTTPException(
                 status_code=400,
                 detail="Invalid path: must reside within the configured base directory"
+            )
+        if full_path == pathlib.Path(full_path.anchor):
+            raise HTTPException(
+                status_code=400,
+                detail="Cannot replace the filesystem root"
             )
 
         # Determine archive type and validate
@@ -322,8 +321,9 @@ async def extract_archive(
             temp_file.write(content)
             temp_file_path = temp_file.name
 
+        staging_parent = full_path.parent if full_path != base_path else base_path.parent
         staging_path = pathlib.Path(tempfile.mkdtemp(
-            prefix=f".{full_path.name}.staging-", dir=full_path.parent))
+            prefix=f".{full_path.name}.staging-", dir=staging_parent))
         staging_path.chmod(0o755)
 
         # Extract and validate the complete archive before changing the destination.
@@ -345,8 +345,11 @@ async def extract_archive(
         # Keep the previous deployment available for rollback if promotion fails.
         if full_path.exists() or full_path.is_symlink():
             backup_holder = pathlib.Path(tempfile.mkdtemp(
-                prefix=f".{full_path.name}.backup-", dir=full_path.parent))
+                prefix=f".{full_path.name}.backup-", dir=staging_parent))
             backup_path = backup_holder / "previous"
+            if full_path == base_path and temp_file_path:
+                os.unlink(temp_file_path)
+                temp_file_path = None
             os.replace(full_path, backup_path)
             backup_moved = True
 
