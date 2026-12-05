@@ -8,9 +8,9 @@ The Hermes Docker image provides:
 
 - **Universal PUT Archive Extraction Service**: Accepts PUT requests with archive files (tar.gz, ZIP, 7z) to any endpoint path, creates directory structure, and extracts archive contents
 - **Multiple Archive Format Support**: Supports tar.gz, .tgz, ZIP, and 7z archive formats
-- **Health Check Endpoint**: Provides a `/health` endpoint for monitoring and container orchestration
+- **Monitoring Endpoints**: Provides `/health` and `/ready` endpoints for liveness and readiness
 - **FastAPI-based**: Built on FastAPI with automatic API documentation
-- **Production Ready**: Includes proper security configuration, non-root user, and health checks
+- **Container Defaults**: Runs as a non-root user and includes a readiness check; production deployments need additional controls
 
 ### Key Features
 
@@ -18,7 +18,7 @@ The Hermes Docker image provides:
 - 🧹 **Catch-all DELETE cleanup**: Any DELETE request to `/path/to/anything` removes the corresponding directory or file tree under the base directory
 - � **Multiple Archive Formats**: Supports tar.gz, .tgz, ZIP (.zip), and 7z (.7z) archive formats
 - �📁 **Filesystem Integration**: Creates actual directories on the local filesystem under a configured base directory and extracts archive contents
-- 🔄 **Content Replacement**: Automatically removes existing content at target path before extraction to ensure clean deployment
+- 🔄 **Content Replacement**: Stages replacement content before publishing it at the target path
 - 🔐 **Security Validation**: Validates file types and rejects archives with unsafe paths (absolute paths, `..` traversal)
 - 🏥 **Built-in health checks**: `/health` endpoint returns service status and version
 - 📚 **Auto-generated docs**: OpenAPI/Swagger documentation at `/docs`
@@ -27,7 +27,7 @@ The Hermes Docker image provides:
 
 ## Installation
 
-### Using Docker Hub (Recommended)
+### Using Cloudsmith
 
 ```bash
 # Pull the latest version
@@ -36,6 +36,10 @@ docker pull docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
 # Or pull a specific version
 docker pull docker.cloudsmith.io/hermesbaby/hermes/hermes:v1976.06.04.1
 ```
+
+For production, deploy a verified immutable image digest (`image@sha256:...`)
+rather than a mutable tag. Review and update the base image regularly, rebuild,
+scan, and deploy a newly verified digest.
 
 ### Building from Source
 
@@ -53,8 +57,11 @@ docker build -t hermes:local .
 ### Quick Start
 
 ```bash
-# Run the container with required environment variable
-docker run -e HERMES_BASE_DIRECTORY="/app/data" -p 8000:8000 docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
+# Create a writable parent and content directory for UID/GID 1000.
+mkdir -p hermes-data/content
+docker run -e HERMES_BASE_DIRECTORY="/data/content" \
+  -v "$PWD/hermes-data:/data" -p 127.0.0.1:8000:8000 \
+  docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
 
 # Test the service
 curl http://localhost:8000/health
@@ -82,6 +89,7 @@ curl -X DELETE http://localhost:8000/test/upload
 ```
 
 ⚠️ **Important**: The `HERMES_BASE_DIRECTORY` environment variable is **required**. The service will not start without it.
+This quick start has no authentication and is for local testing only.
 
 ### Running with Docker Compose
 
@@ -91,26 +99,25 @@ Create a `docker-compose.yml` file:
 version: '3.8'
 services:
   hermes:
-    image: docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
+    image: docker.cloudsmith.io/hermesbaby/hermes/hermes:latest # Pin a verified digest in production
     environment:
-      - HERMES_BASE_DIRECTORY=/app/data
-      - HERMES_API_TOKEN=your-secure-token-here  # Optional: Enable API token security
+      - HERMES_BASE_DIRECTORY=/data/content
+      - HERMES_API_TOKEN=${HERMES_API_TOKEN}
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     volumes:
-      - hermes_data:/app/data
+      - ./hermes-data:/data
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      test: ["CMD", "curl", "-f", "http://localhost:8000/ready"]
       interval: 30s
       timeout: 10s
       retries: 3
       start_period: 10s
 
-volumes:
-  hermes_data:
 ```
 
-Then run:
+Create `hermes-data/content` with ownership writable by the container's UID/GID 1000,
+set `HERMES_API_TOKEN` to a strong secret, and then run:
 
 ```bash
 docker-compose up -d
@@ -187,9 +194,19 @@ The service runs on port 8000 by default and **requires** the `HERMES_BASE_DIREC
 
 #### Optional Environment Variables
 
+- **`HERMES_MAX_UPLOAD_BYTES`**: Limits the streamed raw request body, including multipart overhead (default 1 GiB).
+- **`HERMES_MAX_EXPANDED_BYTES`**: Limits expanded archive content (default 4 GiB).
+- **`HERMES_MAX_ARCHIVE_ENTRIES`**: Limits archive entries (default 10,000).
 - **`HERMES_API_TOKEN`**: **Optional**. API token for securing PUT requests. When set, all PUT requests must include a valid token via `Authorization: Bearer <token>` or `X-API-Token: <token>` header. Health endpoint remains unprotected.
-- **`HERMES_TEMP_DIRECTORY`**: **Optional**. Directory for temporary files during archive processing. If not set, uses `HERMES_BASE_DIRECTORY`. Useful in containerized environments to avoid `/tmp` space issues by using a mounted volume with sufficient space.
-- **`HERMES_URL_REGEX`**: **Optional**. Regular expression (matched against the full request path, including leading `/`) that allowlists which URLs can be used for PUT and DELETE. Requests to paths that do not match return `403 Forbidden`. Invalid patterns fail startup. Example: `^/projects/(?:[^/]+/){3,}.*$` requires at least three subdirectories under `/projects`.
+- **`HERMES_TEMP_DIRECTORY`**: Optional private directory for buffering raw request bodies; defaults to the system temporary directory. The multipart parser may separately use the system temporary directory.
+- **`HERMES_URL_REGEX`**: **Optional**. Regular expression matched against the canonical mutation URL path, including its leading `/`. Requests to paths that do not match return `403 Forbidden`; invalid patterns fail startup.
+
+Archive parsing and extraction also run in a subprocess with fixed limits:
+512 MiB of address space, 30 seconds of CPU time, 60 seconds of wall-clock time,
+and 1 MiB of result metadata. 7z LZMA dictionaries are limited to 64 MiB.
+These limits are independent of the configurable archive quotas and can reject
+otherwise valid archives. For 7z archives, only LZMA, LZMA2, or stored streams
+with supported filters are accepted; other 7z compression methods are rejected.
 
 #### Systemd Service Environment Variables
 
@@ -235,6 +252,10 @@ docker run \
 
 ## API Endpoints
 
+`HERMES_URL_REGEX` authorizes the canonical URL path for both PUT and DELETE,
+not an alternate spelling of the path. Set a token for both mutation methods;
+when the token is unset or empty, neither method requires authentication.
+
 ### Health Check
 
 ```http
@@ -251,7 +272,19 @@ GET /health
 }
 ```
 
+### Readiness
+
+```http
+GET /ready
+```
+
+Use `/ready` to check readiness for serving requests; `/health` is the liveness
+endpoint.
+
 ### Universal PUT Archive Extraction
+
+The literal path `/` can replace the base directory. Nonliteral aliases resolving
+to the root are forbidden, as is DELETE of the root.
 
 ```http
 PUT /{any_path}
@@ -268,7 +301,7 @@ X-API-Token: <token>           # Alternative token header
 
 #### Authentication
 
-When `HERMES_API_TOKEN` environment variable is configured, all PUT requests require authentication using one of:
+When `HERMES_API_TOKEN` is configured, PUT and DELETE requests require authentication using one of:
 
 1. **Bearer Token** (recommended): `Authorization: Bearer <your-token>`
 2. **Custom Header**: `X-API-Token: <your-token>`
@@ -343,7 +376,7 @@ curl -X PUT -F "file=@backup.7z" http://localhost:8000/backups/daily-7z
 **Extraction Details:**
 
 - **Base Directory**: All directories are created under the configured `HERMES_BASE_DIRECTORY` environment variable
-- **Content Replacement**: Existing content at the target path is completely removed before extraction
+- **Content Replacement**: Extraction is staged before the existing target is replaced
 - **Archive Structure Preserved**: Internal directory structure of all archive formats is maintained after extraction
 - **File Type Validation**: Supports `.tar.gz`, `.tgz`, `.zip`, and `.7z` archive formats
 - **Security Filtering**: Archives with absolute paths (`/etc/passwd`) or directory traversal (`../`) are rejected for all formats
@@ -540,12 +573,39 @@ docker exec <container_id> ls -la /app/test/test/endpoint-*/
 
 ## Configuration
 
+### Storage, concurrency, and recovery
+
+Hermes serializes mutations globally across processes using `flock`. Its private
+state is a sibling of the base directory, named `.<basename>.hermes-state`, on
+the same filesystem. Mount the **parent** containing both the base and private
+state; mounting only the base directory is insufficient. The service user must
+be able to create and modify both directories and their parent. Do not expose
+the private state directory as served content.
+
+Interrupted operations are recovered on startup or the next mutation. Staging
+and rollback do not eliminate a window in which a replaced path can be missing,
+and writes are not fsynced for crash durability. There is no consistency
+guarantee across multiple requests or for external readers. Keep independent
+backups and test restoration.
+
+The state directory must remain private and service-owned. All writers must use
+Hermes and the same state directory; do not modify the publication tree or
+private state concurrently from outside Hermes. Back up the published tree and
+state together while mutations are stopped; restore both on the same filesystem
+and check readiness before serving traffic.
+
+Request bodies are buffered on disk before multipart parsing. Configure proxy
+body-size, connection, timeout, and concurrent upload limits as well as storage
+quotas for the system temporary directory and `HERMES_TEMP_DIRECTORY`. The
+multipart parser has its own field and file-count limits and may also spill to
+the system temporary directory. Never expose those directories via the web server.
+
 ### Extraction Configuration
 
 - **Base Directory**: Configured via the required `HERMES_BASE_DIRECTORY` environment variable
 - **Directory Permissions**: Created with default permissions (755)
 - **Path Handling**: Safely handles nested paths, special characters, and edge cases
-- **Content Replacement**: Existing content is completely removed before new extraction
+- **Content Replacement**: New content is staged before replacement
 - **Archive Validation**: tar.gz, .tgz, ZIP, and 7z files accepted, with security path validation for all formats
 - **Structure Preservation**: Complete internal directory structure of all archive formats is maintained
 
@@ -562,7 +622,9 @@ After installing Hermes as a systemd service, you can update the configuration b
 **Update Process:**
 1. Edit the configuration file: `sudo nano /etc/hermes/hermes.env`
 2. Restart the service: `sudo systemctl restart hermes`
-3. If changing data directory, ensure proper ownership:
+3. If changing data directory, rerun the installer with `HERMES_DATA_DIR` to
+   regenerate the parent/name mount configuration and private state directory.
+   Ensure proper ownership:
    ```bash
    sudo chown -R $(id -u hermes):$(id -g hermes) /new/data/path
    sudo chmod -R 755 /new/data/path
@@ -594,7 +656,7 @@ sudo systemctl restart hermes
 
 After installing Hermes as a systemd service, you can update to the latest container image version:
 
-**Quick Update (Recommended):**
+**Quick Update (mutable tag; use digest-pinned deployments in production):**
 ```bash
 # Pull the latest container image
 sudo podman pull docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
@@ -643,7 +705,7 @@ echo "Update completed successfully!"
 
 **Notes:**
 - Your API token and configuration remain unchanged
-- The service automatically uses the `:latest` tag, so pulling updates the image
+- The service installation uses the mutable `:latest` tag. For production, configure an immutable digest and explicitly update it after verifying a new image.
 - Both Docker and Podman are supported - use the appropriate command for your system
 - Old unused images can be removed with `sudo podman image prune` or `sudo docker image prune`
 
@@ -655,14 +717,17 @@ echo "Update completed successfully!"
 
 #### Optional Variables
 
-- **`HERMES_API_TOKEN`**: API token for securing PUT requests
-- **`HERMES_TEMP_DIRECTORY`**: Temporary directory for uploaded files during processing (defaults to `HERMES_BASE_DIRECTORY`)
+- **`HERMES_MAX_UPLOAD_BYTES`**, **`HERMES_MAX_EXPANDED_BYTES`**, and **`HERMES_MAX_ARCHIVE_ENTRIES`**: See [Environment Configuration](#environment-configuration) for resource limits.
+- **`HERMES_URL_REGEX`**: Restricts canonical mutation paths.
+- **`HERMES_API_TOKEN`**: API token for securing PUT and DELETE requests
+- **`HERMES_TEMP_DIRECTORY`**: Directory for buffering raw request bodies (defaults to the system temporary directory)
 - `PYTHONUNBUFFERED=1`: Ensures Python output is not buffered
 - `PYTHONDONTWRITEBYTECODE=1`: Prevents Python from writing .pyc files
 
 ### Health Check Configuration
 
-The Docker image includes built-in health checks:
+The Docker image uses `/ready` for its built-in readiness check. `/health` is
+available for liveness monitoring.
 
 - **Interval**: 30 seconds
 - **Timeout**: 30 seconds  
@@ -673,7 +738,7 @@ The Docker image includes built-in health checks:
 
 ### API Token Authentication
 
-Hermes supports optional API token authentication for PUT requests:
+Hermes supports optional API token authentication for PUT and DELETE requests:
 
 - **Configure via environment**: Set `HERMES_API_TOKEN` to enable authentication
 - **Two authentication methods**: Bearer token (`Authorization: Bearer <token>`) or custom header (`X-API-Token: <token>`)
@@ -693,6 +758,12 @@ curl -X PUT -F "file=@app.tar.gz" \
 ### Container Security
 
 - Runs as non-root user (`hermes`)
+- A rootless container runtime is recommended; the image user alone does not make the runtime rootless.
+- Restrict network access and use a reverse proxy with TLS and external authentication as appropriate. An unset or empty token leaves PUT and DELETE unauthenticated.
+- The single token grants access to every path allowed by the URL regex; it is
+  not per-project authorization. Use a proxy for independent project policies.
+- Keep tokens out of URLs, logs, shell history, image layers, and source control;
+  protect environment files and use a secret manager where available.
 - Minimal base image (Python 3.12 slim)
 - No unnecessary dependencies
 - Regular security scanning with Trivy
@@ -713,12 +784,13 @@ See `LICENSE.md` for full details.
 
 **Permission Denied Error**: If you encounter permission errors like `{"detail":"Failed to extract archive: [Errno 13] Permission denied: '/var/www'"}`, see the [Troubleshooting Guide](TROUBLESHOOTING.md) for detailed solutions.
 
-**Quick Fix for Permission Issues**:
+**Example mount for permission troubleshooting** (prepare a writable host directory
+for UID/GID 1000 and mount the parent of the base and state directories):
 ```bash
 # Use volume mounting (recommended)
 docker run -d \
-  -v /var/www/html/test:/app/data \
-  -e HERMES_BASE_DIRECTORY="/app/data" \
+  -v /var/www/hermes:/data \
+  -e HERMES_BASE_DIRECTORY="/data/content" \
   -p 8000:8000 \
   docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
 ```

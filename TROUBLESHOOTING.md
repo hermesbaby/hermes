@@ -1,5 +1,12 @@
 # Hermes Docker Troubleshooting Guide
 
+> **Storage layout:** Some older examples below mount only the content directory
+> or assume a container path already exists. Current Hermes requires an existing
+> writable base directory and a private sibling state directory on the same
+> filesystem. Mount their parent instead, as shown in [Docker usage](DOCKER.md#manual-docker-usage).
+> Use `/ready` to check storage and bind the backend to loopback in production.
+> Do not print API tokens or place them in shell history.
+
 ## Common Issues and Solutions
 
 ### Permission Denied Error: `/var/www`
@@ -86,11 +93,9 @@ For production deployments, it's highly recommended to enable API token authenti
 ```bash
 # Generate a secure random token
 export HERMES_API_TOKEN=$(openssl rand -hex 32)
-echo "Generated token: $HERMES_API_TOKEN"
 
 # Or use a UUID-based token
 export HERMES_API_TOKEN=$(uuidgen | tr -d '-')
-echo "Generated token: $HERMES_API_TOKEN"
 ```
 
 #### Running with API Token

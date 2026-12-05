@@ -53,18 +53,52 @@ The GitHub Actions workflow (`.github/workflows/release.yml`) will:
 
 ## Manual Docker Usage
 
-You can also build and run the image locally:
+The build pins Poetry 2.3.3 and installs main dependencies from the committed
+`poetry.lock`. Keep the lockfile in sync with `pyproject.toml`.
+
+You can build and run the image locally:
 
 ```bash
 # Build the image
 docker build -t hermes:local .
 
-# Run the container
-docker run -p 8000:8000 hermes:local
+# Create a host directory writable by the image's UID/GID 1000.
+mkdir -p hermes-data/content
+# Set HERMES_API_TOKEN to a strong secret in your environment.
+# Mount the parent containing both content and its private state.
+docker run -p 127.0.0.1:8000:8000 \
+  -e HERMES_BASE_DIRECTORY=/data/content \
+  -e HERMES_API_TOKEN \
+  -v "$PWD/hermes-data:/data" hermes:local
 
-# Test the health endpoint
+# Test liveness and readiness
 curl http://localhost:8000/health
+curl http://localhost:8000/ready
 ```
+
+The container user must be able to write to the mounted parent, base directory,
+and private sibling `/data/.content.hermes-state`. They must be on the same
+filesystem. Account for user-namespace remapping when setting host ownership.
+Mounting only `/data/content` does not persist the sibling state. Protect the
+state from public access and maintain independent backups.
+
+PUT and DELETE mutations are globally serialized across processes using
+`flock`. Interrupted work is recovered at startup or the next mutation.
+Replacement stages content and can have a missing-path window during
+publication or rollback; no fsync-based durability or multi-request
+consistency is guaranteed.
+
+The literal PUT `/` may replace the base; DELETE `/` and nonliteral aliases
+resolving to root are forbidden. `HERMES_URL_REGEX` authorizes canonical
+mutation paths. Configure `HERMES_MAX_UPLOAD_BYTES`,
+`HERMES_MAX_EXPANDED_BYTES`, and `HERMES_MAX_ARCHIVE_ENTRIES` to suit available
+resources. The upload limit applies to the streamed raw request body, including
+multipart overhead.
+
+An unset or empty `HERMES_API_TOKEN` leaves mutations unauthenticated. For
+production, use a rootless runtime, limit access through a TLS reverse proxy,
+and use external authentication as appropriate; running as a non-root container
+user alone is not a substitute.
 
 ## Pulling Published Images
 
@@ -77,9 +111,12 @@ docker pull docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
 # Pull a specific version
 docker pull docker.cloudsmith.io/hermesbaby/hermes/hermes:v1.0.0
 
-# Run the pulled image
-docker run -p 8000:8000 docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
+# For deployment, set IMAGE_DIGEST to a verified sha256:... digest:
+docker pull "docker.cloudsmith.io/hermesbaby/hermes/hermes@$IMAGE_DIGEST"
 ```
+
+Review base-image updates regularly, rebuild and scan the image, and deploy a
+new verified digest. Pinning a digest alone does not provide security updates.
 
 ## Troubleshooting
 

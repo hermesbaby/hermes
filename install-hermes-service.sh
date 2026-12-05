@@ -6,7 +6,7 @@
 # Environment Variables:
 #   HERMES_API_TOKEN  - Custom API token (generated if not provided)
 #   HERMES_DATA_DIR   - Custom data directory (defaults to /var/www/html)
-#   HERMES_TEMP_DIR   - Custom temporary directory (defaults to HERMES_DATA_DIR)
+#   HERMES_TEMP_DIR   - Custom temporary directory (defaults to private state)
 #   HERMES_URL_REGEX  - Optional regex restricting allowed request URLs (passed through to container)
 #
 # Usage Examples:
@@ -69,8 +69,15 @@ SERVICE_NAME="hermes"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 ENV_DIR="/etc/hermes"
 ENV_FILE="${ENV_DIR}/hermes.env"
-DATA_DIR="${HERMES_DATA_DIR:-/var/www/html}"
-TEMP_DIR="${HERMES_TEMP_DIR:-$DATA_DIR}"
+DATA_DIR="$(realpath -m "${HERMES_DATA_DIR:-/var/www/html}")"
+if [ "$DATA_DIR" = "/" ]; then
+    print_error "HERMES_DATA_DIR cannot be the filesystem root"
+    exit 1
+fi
+DATA_PARENT="$(dirname "$DATA_DIR")"
+DATA_NAME="$(basename "$DATA_DIR")"
+STATE_DIR="$DATA_PARENT/.$DATA_NAME.hermes-state"
+TEMP_DIR="${HERMES_TEMP_DIR:-$STATE_DIR}"
 URL_REGEX="${HERMES_URL_REGEX:-}"
 SYSTEM_USER="hermes"
 
@@ -78,9 +85,9 @@ SYSTEM_USER="hermes"
 if [ -z "$HERMES_API_TOKEN" ]; then
     print_step "Generating secure API token..."
     HERMES_API_TOKEN=$(openssl rand -hex 32)
-    print_success "Generated API token: ${HERMES_API_TOKEN:0:16}..."
+    print_success "Generated API token"
 else
-    print_step "Using provided API token: ${HERMES_API_TOKEN:0:16}..."
+    print_step "Using provided API token"
 fi
 
 # Check data directory configuration
@@ -91,8 +98,8 @@ else
 fi
 
 # Check temp directory configuration
-if [ "$TEMP_DIR" = "$DATA_DIR" ]; then
-    print_step "Using data directory for temporary files: $TEMP_DIR"
+if [ "$TEMP_DIR" = "$STATE_DIR" ]; then
+    print_step "Using private state directory for temporary files: $TEMP_DIR"
 else
     print_step "Using custom temporary directory: $TEMP_DIR"
 fi
@@ -115,6 +122,8 @@ cat > "$ENV_FILE" << EOF
 # Generated on $(date)
 HERMES_API_TOKEN=$HERMES_API_TOKEN
 HERMES_DATA_DIR=$DATA_DIR
+HERMES_DATA_PARENT=$DATA_PARENT
+HERMES_DATA_NAME=$DATA_NAME
 HERMES_TEMP_DIR=$TEMP_DIR
 HERMES_URL_REGEX=$URL_REGEX
 EOF
@@ -137,6 +146,18 @@ HERMES_UID=$(id -u "$SYSTEM_USER")
 HERMES_GID=$(id -g "$SYSTEM_USER")
 print_step "Using UID:GID $HERMES_UID:$HERMES_GID for container user mapping"
 
+if [ ! -d "$DATA_DIR" ]; then
+    mkdir -p "$DATA_DIR"
+    chown "$HERMES_UID:$HERMES_GID" "$DATA_DIR"
+fi
+if [ -L "$STATE_DIR" ]; then
+    print_error "State directory must not be a symlink: $STATE_DIR"
+    exit 1
+fi
+mkdir -p "$STATE_DIR"
+chown "$HERMES_UID:$HERMES_GID" "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
 # Create systemd service file
 print_step "Creating systemd service file..."
 
@@ -158,13 +179,13 @@ ExecStartPre=-$CONTAINER_COMMAND rm $SERVICE_NAME
 ExecStart=$CONTAINER_COMMAND run -d \\
     --name $SERVICE_NAME \\
     --user $HERMES_UID:$HERMES_GID \\
-    -v "\${HERMES_DATA_DIR}":/www-root \\
+    -v "\${HERMES_DATA_PARENT}":/data \\
     -v "\${HERMES_TEMP_DIR}":/temp-root \\
-    -e HERMES_BASE_DIRECTORY="/www-root" \\
+    -e HERMES_BASE_DIRECTORY="/data/\${HERMES_DATA_NAME}" \\
     -e HERMES_TEMP_DIRECTORY="/temp-root" \\
     -e HERMES_API_TOKEN="\${HERMES_API_TOKEN}" \\
     -e HERMES_URL_REGEX="\${HERMES_URL_REGEX}" \\
-    -p 8000:8000 \\
+    -p 127.0.0.1:8000:8000 \\
     --restart unless-stopped \\
     docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
 ExecStop=$CONTAINER_COMMAND stop $SERVICE_NAME
@@ -194,12 +215,12 @@ ExecStartPre=-$CONTAINER_COMMAND rm $SERVICE_NAME
 ExecStart=$CONTAINER_COMMAND run -d \\
     --name $SERVICE_NAME \\
     --user $HERMES_UID:$HERMES_GID \\
-    -v "\${HERMES_DATA_DIR}":/www-root \\
+    -v "\${HERMES_DATA_PARENT}":/data \\
     -v "\${HERMES_TEMP_DIR}":/temp-root \\
-    -e HERMES_BASE_DIRECTORY="/www-root" \\
+    -e HERMES_BASE_DIRECTORY="/data/\${HERMES_DATA_NAME}" \\
     -e HERMES_TEMP_DIRECTORY="/temp-root" \\
     -e HERMES_API_TOKEN="\${HERMES_API_TOKEN}" \\
-    -p 8000:8000 \\
+    -p 127.0.0.1:8000:8000 \\
     --restart unless-stopped \\
     -e HERMES_URL_REGEX="\${HERMES_URL_REGEX}" \\
     docker.cloudsmith.io/hermesbaby/hermes/hermes:latest
@@ -245,9 +266,8 @@ fi
 
 # Test the service
 print_step "Testing Hermes API..."
-if curl -s http://localhost:8000/health > /dev/null; then
-    HEALTH_RESPONSE=$(curl -s http://localhost:8000/health)
-    print_success "Hermes API is responding: $HEALTH_RESPONSE"
+if curl -fsS http://localhost:8000/ready > /dev/null; then
+    print_success "Hermes API is ready"
 else
     print_warning "Hermes API is not responding yet. It may still be starting up."
 fi
@@ -263,8 +283,7 @@ echo "   Temp directory: $TEMP_DIR"
 echo "   URL regex: ${URL_REGEX:-<none>}"
 echo "   API endpoint: http://localhost:8000"
 echo
-echo "🔑 Your API token: $HERMES_API_TOKEN"
-echo "   (Also stored securely in $ENV_FILE)"
+echo "🔑 The API token is stored in $ENV_FILE (root access required)."
 echo
 echo "🎛️  Service Management Commands:"
 echo "   Start:    sudo systemctl start $SERVICE_NAME"

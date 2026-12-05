@@ -22,9 +22,6 @@ __pycache__/
 venv/
 .env
 
-# Poetry
-poetry.lock
-
 # CI/CD
 .github/
 ci/
