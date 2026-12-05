@@ -245,6 +245,21 @@ async def extract_archive(
 
     try:
         ensure_path_allowed(path)
+        if not path.strip("/"):
+            raise HTTPException(
+                status_code=400,
+                detail="Path is required for PUT and cannot be the base directory"
+            )
+
+        # Resolve the target and ensure it remains under the configured base directory.
+        base_path = pathlib.Path(settings.base_directory).resolve()
+        full_path = (base_path / path.lstrip('/')).resolve()
+        if base_path not in full_path.parents:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid path: must reside within the configured base directory"
+            )
+
         # Determine archive type and validate
         archive_type = get_archive_type(file.filename)
         if archive_type == "unknown":
@@ -253,11 +268,7 @@ async def extract_archive(
                 detail="File must be a supported archive format: .tar.gz, .tgz, .zip, or .7z"
             )
 
-        # Construct the full path by joining base directory with the requested path
-        full_path = pathlib.Path(settings.base_directory) / path.lstrip('/')
-
         # Validate that the base directory exists and is writable
-        base_path = pathlib.Path(settings.base_directory)
         if not base_path.exists():
             raise HTTPException(
                 status_code=500,

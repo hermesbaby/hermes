@@ -451,6 +451,25 @@ class TestPutArchiveEndpoints:
         assert ".zip" in data["detail"]
         assert ".7z" in data["detail"]
 
+    def test_put_rejects_base_directory(self):
+        files = {"file": ("deployment.zip", io.BytesIO(
+            create_test_zip({"new.txt": "New deployment"})), "application/zip")}
+        response = client.put("/", files=files)
+
+        assert response.status_code == 400
+        assert "base directory" in response.json()["detail"].lower()
+        assert pathlib.Path(settings.base_directory).exists()
+
+    def test_put_rejects_path_outside_base_directory(self):
+        files = {"file": ("deployment.zip", io.BytesIO(
+            create_test_zip({"new.txt": "New deployment"})), "application/zip")}
+        response = client.put(
+            "/%2E%2E/hermes-atomic-traversal-test", files=files)
+
+        assert response.status_code == 400
+        assert not (pathlib.Path(settings.base_directory).parent /
+                    "hermes-atomic-traversal-test").exists()
+
     def test_put_tgz_extension(self):
         """Test PUT request with .tgz extension works"""
         test_files = {
