@@ -410,6 +410,33 @@ class TestPutArchiveEndpoints:
         if created_path.exists():
             shutil.rmtree(created_path)
 
+    def test_put_preserves_existing_content_when_extraction_fails(self):
+        test_path = pathlib.Path(settings.base_directory) / "failed-replacement-test"
+        test_path.mkdir(parents=True, exist_ok=True)
+        existing_file = test_path / "existing.txt"
+        existing_file.write_text("Keep this deployment")
+        zip_content = create_test_zip({"new.txt": "New deployment"})
+
+        def fail_after_partial_extraction(_, extract_path):
+            (extract_path / "partial.txt").write_text("Incomplete deployment")
+            raise RuntimeError("extraction failed")
+
+        files = {"file": ("replacement.zip", io.BytesIO(
+            zip_content), "application/zip")}
+        with patch("hermesbaby.hermes.main.extract_zip",
+                   side_effect=fail_after_partial_extraction):
+            response = client.put("/failed-replacement-test", files=files)
+
+        assert response.status_code == 500
+        assert existing_file.read_text() == "Keep this deployment"
+        assert not (test_path / "partial.txt").exists()
+        assert not list(test_path.parent.glob(
+            ".failed-replacement-test.staging-*"))
+        assert not list(test_path.parent.glob(
+            ".failed-replacement-test.backup-*"))
+
+        shutil.rmtree(test_path)
+
     def test_put_invalid_file_type(self):
         """Test PUT request with unsupported file type returns error"""
         # Create a regular text file
